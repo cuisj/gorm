@@ -473,6 +473,18 @@ func (scope *Scope) quoteIfPossible(str string) string {
 	return str
 }
 
+// Resolve DM column names once per result set using the actual scan target.
+func (scope *Scope) rowScanner(rows *sql.Rows, columns []string, explicit bool) func([]*Field) {
+	resolve := scope.Dialect().GetName() == "dm"
+	return func(fields []*Field) {
+		if resolve {
+			columns = dmScanColumns(columns, fields, explicit)
+			resolve = false
+		}
+		scope.scan(rows, columns, fields)
+	}
+}
+
 func (scope *Scope) scan(rows *sql.Rows, columns []string, fields []*Field) {
 	var (
 		ignored            interface{}
@@ -493,8 +505,10 @@ func (scope *Scope) scan(rows *sql.Rows, columns []string, fields []*Field) {
 		}
 
 		for fieldIndex, field := range selectFields {
-			if field.DBName == column {
+			if field.DBName == column && (field.IsNormal || field.IsIgnored || scope.Dialect().GetName() != "dm") {
 				if field.Field.Kind() == reflect.Ptr {
+					// A pointer can supersede an ignored value field with the same column.
+					delete(resetFields, index)
 					values[index] = field.Field.Addr().Interface()
 				} else {
 					reflectValue := reflect.New(reflect.PtrTo(field.Struct.Type))
@@ -770,15 +784,6 @@ func (scope *Scope) selectSQL() string {
 	if len(scope.Search.selects) == 0 {
 		if len(scope.Search.joinConditions) > 0 {
 			return fmt.Sprintf("%v.*", scope.QuotedTableName())
-		}
-
-		if len(scope.Fields()) > 0 {
-			columns := make([]string, len(scope.Fields()))
-			for idx, fld := range scope.Fields() {
-				columns[idx] = scope.Quote(fld.DBName)
-			}
-
-			return strings.Join(columns, ", ")
 		}
 
 		return "*"

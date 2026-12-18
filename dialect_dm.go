@@ -4,6 +4,7 @@ package gorm
 
 import (
 	"crypto/sha1"
+	"database/sql"
 	"fmt"
 	"reflect"
 	"strconv"
@@ -44,6 +45,100 @@ func turnOffIdentityInsert(scope *Scope) {
 
 func (dm) GetName() string {
 	return "dm"
+}
+
+// Identical spellings can repeat: GORM matches those in result order.
+// Different spellings of the same folded name require exact matches.
+type dmNames map[string]string
+
+func (names dmNames) add(name string) {
+	key := strings.ToLower(name)
+	if prev, found := names[key]; found && prev != name {
+		names[key] = ""
+	} else {
+		names[key] = name
+	}
+}
+
+func dmScanColumns(columns []string, fields []*Field, explicit bool) []string {
+	exact := make(map[string]bool, len(fields))
+	normal, ignored := make(dmNames), make(dmNames)
+	for _, field := range fields {
+		if field.DBName == "" || (!field.IsNormal && !field.IsIgnored) {
+			continue
+		}
+		exact[field.DBName] = true
+		if field.IsIgnored {
+			// Preserve exact aliases on all queries. Only extend case folding
+			// to scalar DTO fields on explicitly requested projections.
+			if explicit && dmScalar(field.Struct.Type) {
+				ignored.add(field.DBName)
+			}
+		} else {
+			normal.add(field.DBName)
+		}
+	}
+
+	labels := make(dmNames, len(columns))
+	for _, column := range columns {
+		labels.add(column)
+	}
+	var mapped []string
+	for i, column := range columns {
+		key := strings.ToLower(column)
+		if exact[column] || labels[key] == "" {
+			continue
+		}
+		name, found := normal[key]
+		if !found {
+			name = ignored[key]
+		}
+		if name != "" {
+			if mapped == nil {
+				mapped = append([]string(nil), columns...)
+			}
+			mapped[i] = name
+		}
+	}
+	if mapped != nil {
+		return mapped
+	}
+	return columns
+}
+
+func dmScalar(t reflect.Type) bool {
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.String, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Float32, reflect.Float64:
+		return true
+	}
+	return t == reflect.TypeOf(time.Time{}) || t == reflect.TypeOf([]byte(nil)) ||
+		reflect.PtrTo(t).Implements(reflect.TypeOf((*sql.Scanner)(nil)).Elem())
+}
+
+// Keep the link keys separate from identically named columns on the target.
+// A custom preload projection may not include the link keys at all.
+func dmPreloadSelect(db *DB, target *Scope, join string, keys []string) (*DB, bool) {
+	var projection string
+	switch query := db.search.selects["query"].(type) {
+	case string:
+		projection = query
+	case []string:
+		projection = strings.Join(query, ", ")
+	}
+	args, _ := db.search.selects["args"].([]interface{})
+	explicit := strings.TrimSpace(projection) != ""
+	if !explicit {
+		projection = target.QuotedTableName() + ".*"
+		args = nil
+	}
+	for _, key := range keys {
+		projection += ", " + target.Quote(join) + "." + target.Quote(key)
+	}
+	return db.Select(projection, args...), explicit
 }
 
 func (s *dm) SetDB(db SQLCommon) {

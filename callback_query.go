@@ -69,6 +69,7 @@ func queryCallback(scope *Scope) {
 			defer rows.Close()
 
 			columns, _ := rows.Columns()
+			scan := scope.rowScanner(rows, columns, scope.Search.raw || len(scope.Search.selects) != 0)
 			for rows.Next() {
 				scope.db.RowsAffected++
 
@@ -77,7 +78,7 @@ func queryCallback(scope *Scope) {
 					elem = reflect.New(resultType).Elem()
 				}
 
-				scope.scan(rows, columns, scope.New(elem.Addr().Interface()).Fields())
+				scan(scope.New(elem.Addr().Interface()).Fields())
 
 				if isSlice {
 					if isPtr {

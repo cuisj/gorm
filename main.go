@@ -386,7 +386,8 @@ func (s *DB) ScanRows(rows *sql.Rows, result interface{}) error {
 	)
 
 	if clone.AddError(err) == nil {
-		scope.scan(rows, columns, scope.Fields())
+		scan := scope.rowScanner(rows, columns, true)
+		scan(scope.Fields())
 	}
 
 	return clone.Error

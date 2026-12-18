@@ -311,7 +311,11 @@ func (scope *Scope) handleManyToManyPreload(field *Field, conditions []interface
 	newScope := scope.New(reflect.New(fieldType).Interface())
 	preloadDB = preloadDB.Table(newScope.TableName()).Model(newScope.Value)
 
-	if len(preloadDB.search.selects) == 0 {
+	explicit := len(preloadDB.search.selects) != 0
+	dmPreload := scope.Dialect().GetName() == "dm"
+	if dmPreload {
+		preloadDB, explicit = dmPreloadSelect(preloadDB, newScope, joinTableHandler.Table(preloadDB), sourceKeys)
+	} else if !explicit {
 		preloadDB = preloadDB.Select("*")
 	}
 
@@ -329,7 +333,24 @@ func (scope *Scope) handleManyToManyPreload(field *Field, conditions []interface
 	}
 	defer rows.Close()
 
-	columns, _ := rows.Columns()
+	columns, err := rows.Columns()
+	if scope.Err(err) != nil {
+		return
+	}
+	if dmPreload {
+		// The added link keys are the last columns. Give them private scan
+		// names, independent of user aliases and other columns from "*".
+		if len(columns) < len(sourceKeys) {
+			scope.Err(errors.New("gorm: missing DM preload keys"))
+			return
+		}
+		columns = append([]string(nil), columns...)
+		for i := range sourceKeys {
+			sourceKeys[i] = "\x00gorm_key_" + strconv.Itoa(i)
+			columns[len(columns)-len(sourceKeys)+i] = sourceKeys[i]
+		}
+	}
+	scan := scope.rowScanner(rows, columns, explicit)
 	for rows.Next() {
 		var (
 			elem   = reflect.New(fieldType).Elem()
@@ -342,7 +363,7 @@ func (scope *Scope) handleManyToManyPreload(field *Field, conditions []interface
 			joinTableFields = append(joinTableFields, &Field{StructField: &StructField{DBName: sourceKey, IsNormal: true}, Field: reflect.New(foreignKeyType).Elem()})
 		}
 
-		scope.scan(rows, columns, append(fields, joinTableFields...))
+		scan(append(fields, joinTableFields...))
 
 		scope.New(elem.Addr().Interface()).
 			InstanceSet("gorm:skip_query_callback", true).
