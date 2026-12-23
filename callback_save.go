@@ -95,7 +95,21 @@ func saveBeforeAssociationsCallback(scope *Scope) {
 	}
 }
 
+// Capture child foreign keys before a re-key so an ORM rollback restores
+// both ends of the in-memory association.
+func (scope *Scope) setAssociationReference(child *Scope, name string, value interface{}) {
+	if scope.rekey {
+		if field, ok := child.FieldByName(name); ok && field.Field.IsValid() && field.Field.CanSet() {
+			scope.rememberOpenGaussKey(field)
+		}
+	}
+	scope.Err(child.SetColumn(name, value))
+}
+
 func saveAfterAssociationsCallback(scope *Scope) {
+	if scope.rekey && (scope.HasError() || scope.db.RowsAffected == 0) {
+		return
+	}
 	for _, field := range scope.Fields() {
 		autoUpdate, autoCreate, saveReference, relationship := saveAssociationCheck(scope, field)
 
@@ -114,7 +128,7 @@ func saveAfterAssociationsCallback(scope *Scope) {
 							for idx, fieldName := range relationship.ForeignFieldNames {
 								associationForeignName := relationship.AssociationForeignDBNames[idx]
 								if f, ok := scope.FieldByName(associationForeignName); ok {
-									scope.Err(newScope.SetColumn(fieldName, f.Field.Interface()))
+									scope.setAssociationReference(newScope, fieldName, f.Field.Interface())
 								}
 							}
 						}
@@ -147,7 +161,7 @@ func saveAfterAssociationsCallback(scope *Scope) {
 						for idx, fieldName := range relationship.ForeignFieldNames {
 							associationForeignName := relationship.AssociationForeignDBNames[idx]
 							if f, ok := scope.FieldByName(associationForeignName); ok {
-								scope.Err(newScope.SetColumn(fieldName, f.Field.Interface()))
+								scope.setAssociationReference(newScope, fieldName, f.Field.Interface())
 							}
 						}
 					}

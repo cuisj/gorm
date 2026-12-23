@@ -23,6 +23,12 @@ func init() {
 // assignUpdatingAttributesCallback assign updating attributes to model
 func assignUpdatingAttributesCallback(scope *Scope) {
 	if attrs, ok := scope.InstanceGet("gorm:update_interface"); ok {
+		if scope.unresolvedOpenGaussID() {
+			scope.SkipLeft()
+			return
+		}
+		// Assigning the update map can itself clear a non-key ID.
+		scope.requireWhere = scope.requireWhere || scope.lowercaseOpenGauss() && scope.nonPrimaryID()
 		if updateMaps, hasUpdate := scope.updatedAttrsWithValues(attrs); hasUpdate {
 			scope.InstanceSet("gorm:update_attrs", updateMaps)
 		} else {
@@ -36,6 +42,10 @@ func beforeUpdateCallback(scope *Scope) {
 	if scope.DB().HasBlockGlobalUpdate() && !scope.hasConditions() {
 		scope.Err(errors.New("missing WHERE clause while updating"))
 		return
+	}
+	if scope.lowercaseOpenGauss() {
+		scope.requireWhere = scope.requireWhere || scope.nonPrimaryID()
+		scope.rememberOpenGaussKeys()
 	}
 	if _, ok := scope.Get("gorm:update_column"); !ok {
 		if !scope.HasError() {
@@ -56,12 +66,22 @@ func updateTimeStampForUpdateCallback(scope *Scope) {
 
 // updateCallback the callback used to update data to database
 func updateCallback(scope *Scope) {
+	if len(scope.originalKeys) > 0 {
+		scope.restoreOpenGaussKeys(true)
+	}
 	if !scope.HasError() {
 		var sqls []string
 
 		if updateAttrs, ok := scope.InstanceGet("gorm:update_attrs"); ok {
 			// Sort the column names so that the generated SQL is the same every time.
 			updateMap := updateAttrs.(map[string]interface{})
+			if scope.rekey {
+				apply := scope.prepareOpenGaussKeys(updateMap)
+				if scope.HasError() {
+					return
+				}
+				defer apply()
+			}
 			var columns []string
 			for c := range updateMap {
 				columns = append(columns, c)

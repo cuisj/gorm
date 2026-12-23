@@ -180,10 +180,13 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 		scope.db.parent.RUnlock()
 	}
 
+	// Association keys are resolved with FieldByName during model parsing.
+	// A connection using folded names must not populate the legacy cache.
 	hashKey := struct {
-		singularTable bool
-		reflectType   reflect.Type
-	}{isSingularTable, reflectType}
+		singularTable      bool
+		reflectType        reflect.Type
+		lowercaseOpenGauss bool
+	}{isSingularTable, reflectType, scope.lowercaseOpenGauss()}
 	if value, ok := modelStructsMap.Load(hashKey); ok && value != nil {
 		return value.(*ModelStruct)
 	}
@@ -640,7 +643,21 @@ func (scope *Scope) getModelStruct(rootScope *Scope, allFields []*StructField) *
 	}
 
 	if len(modelStruct.PrimaryFields) == 0 {
-		if field := getForeignField("id", modelStruct.StructFields); field != nil {
+		field := getForeignField("id", modelStruct.StructFields)
+		if hashKey.lowercaseOpenGauss {
+			// Match the physical id column, but never guess between two mappings.
+			field = nil
+			for _, f := range modelStruct.StructFields {
+				if f.IsNormal && !f.IsIgnored && strings.EqualFold(f.DBName, "id") {
+					if field != nil {
+						field = nil
+						break
+					}
+					field = f
+				}
+			}
+		}
+		if field != nil {
 			field.IsPrimaryKey = true
 			modelStruct.PrimaryFields = append(modelStruct.PrimaryFields, field)
 		}

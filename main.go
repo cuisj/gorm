@@ -414,13 +414,18 @@ func (s *DB) Related(value interface{}, foreignKeys ...string) *DB {
 // https://jinzhu.github.io/gorm/crud.html#firstorinit
 func (s *DB) FirstOrInit(out interface{}, where ...interface{}) *DB {
 	c := s.clone()
+	var scope *Scope
 	if result := c.First(out, where...); result.Error != nil {
 		if !result.RecordNotFound() {
 			return result
 		}
-		c.NewScope(out).inlineCondition(where...).initialize()
+		scope = c.NewScope(out).inlineCondition(where...).initialize()
 	} else {
-		c.NewScope(out).updatedAttrsWithValues(c.search.assignAttrs)
+		scope = c.NewScope(out)
+		scope.updatedAttrsWithValues(c.search.assignAttrs)
+	}
+	if scope.HasError() && scope.lowercaseOpenGauss() {
+		return scope.db
 	}
 	return c
 }
@@ -471,6 +476,9 @@ func (s *DB) UpdateColumns(values interface{}) *DB {
 // Save update value in database, if the value doesn't have primary key, will insert it
 func (s *DB) Save(value interface{}) *DB {
 	scope := s.NewScope(value)
+	if scope.unresolvedOpenGaussID() {
+		return scope.db
+	}
 	if !scope.PrimaryKeyZero() {
 		newDB := scope.callCallbacks(s.parent.callbacks.updates).db
 		if newDB.Error == nil && newDB.RowsAffected == 0 {
@@ -681,7 +689,7 @@ func (s *DB) HasTable(value interface{}) bool {
 		tableName = scope.TableName()
 	}
 
-	has := scope.Dialect().HasTable(tableName)
+	has := scope.Dialect().HasTable(scope.physicalIdentifier(tableName))
 	s.AddError(scope.db.Error)
 	return has
 }
@@ -751,7 +759,7 @@ func (s *DB) Association(column string) *Association {
 	var err error
 	var scope = s.Set("gorm:association:source", s.Value).NewScope(s.Value)
 
-	if primaryField := scope.PrimaryField(); primaryField.IsBlank {
+	if primaryField := scope.PrimaryField(); primaryField == nil || primaryField.IsBlank {
 		err = errors.New("primary key can't be nil")
 	} else {
 		if field, ok := scope.FieldByName(column); ok {
@@ -801,7 +809,7 @@ func (s *DB) SetJoinTableHandler(source interface{}, column string, handler Join
 				destination := (&Scope{Value: reflect.New(field.Struct.Type).Interface()}).GetModelStruct().ModelType
 				handler.Setup(field.Relationship, many2many, source, destination)
 				field.Relationship.JoinTableHandler = handler
-				if table := handler.Table(s); scope.Dialect().HasTable(table) {
+				if table := handler.Table(s); scope.Dialect().HasTable(scope.physicalIdentifier(table)) {
 					s.Table(table).AutoMigrate(handler)
 				}
 			}

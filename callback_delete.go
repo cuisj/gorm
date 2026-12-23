@@ -21,12 +21,22 @@ func beforeDeleteCallback(scope *Scope) {
 		return
 	}
 	if !scope.HasError() {
+		if scope.unresolvedOpenGaussID() {
+			return
+		}
+		if scope.lowercaseOpenGauss() {
+			scope.requireWhere = scope.requireWhere || scope.db.HasBlockGlobalUpdate() || scope.nonPrimaryID() || scope.hasPrimaryCondition()
+			scope.rememberOpenGaussKeys()
+		}
 		scope.CallMethod("BeforeDelete")
 	}
 }
 
 // deleteCallback used to delete data from database or set deleted_at to current time (when using with soft delete)
 func deleteCallback(scope *Scope) {
+	if len(scope.originalKeys) > 0 {
+		scope.restoreOpenGaussKeys(true)
+	}
 	if !scope.HasError() {
 		var extraOption string
 		if str, ok := scope.Get("gorm:delete_option"); ok {

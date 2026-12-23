@@ -312,8 +312,26 @@ func (scope *Scope) handleManyToManyPreload(field *Field, conditions []interface
 	preloadDB = preloadDB.Table(newScope.TableName()).Model(newScope.Value)
 
 	explicit := len(preloadDB.search.selects) != 0
-	dmPreload := scope.Dialect().GetName() == "dm"
-	if dmPreload {
+	// Keep composite components distinct even when they contain underscores.
+	linkKey := func(values []interface{}) string { return toString(values) }
+	if scope.lowercaseOpenGauss() && len(sourceKeys) > 1 {
+		linkKey = func(values []interface{}) string {
+			var key strings.Builder
+			for _, value := range values {
+				if value == nil {
+					key.WriteString("-:")
+					continue
+				}
+				part := toString(value)
+				key.WriteString(strconv.Itoa(len(part)))
+				key.WriteByte(':')
+				key.WriteString(part)
+			}
+			return key.String()
+		}
+	}
+	separateKeys := scope.foldResultLabels()
+	if separateKeys {
 		preloadDB, explicit = dmPreloadSelect(preloadDB, newScope, joinTableHandler.Table(preloadDB), sourceKeys)
 	} else if !explicit {
 		preloadDB = preloadDB.Select("*")
@@ -337,11 +355,11 @@ func (scope *Scope) handleManyToManyPreload(field *Field, conditions []interface
 	if scope.Err(err) != nil {
 		return
 	}
-	if dmPreload {
+	if separateKeys {
 		// The added link keys are the last columns. Give them private scan
 		// names, independent of user aliases and other columns from "*".
 		if len(columns) < len(sourceKeys) {
-			scope.Err(errors.New("gorm: missing DM preload keys"))
+			scope.Err(errors.New("gorm: missing preload keys"))
 			return
 		}
 		columns = append([]string(nil), columns...)
@@ -376,7 +394,7 @@ func (scope *Scope) handleManyToManyPreload(field *Field, conditions []interface
 				foreignKeys[idx] = joinTableField.Field.Elem().Interface()
 			}
 		}
-		hashedSourceKeys := toString(foreignKeys)
+		hashedSourceKeys := linkKey(foreignKeys)
 
 		if isPtr {
 			linkHash[hashedSourceKeys] = append(linkHash[hashedSourceKeys], elem.Addr())
@@ -405,11 +423,11 @@ func (scope *Scope) handleManyToManyPreload(field *Field, conditions []interface
 	if indirectScopeValue.Kind() == reflect.Slice {
 		for j := 0; j < indirectScopeValue.Len(); j++ {
 			object := indirect(indirectScopeValue.Index(j))
-			key := toString(getValueFromFields(object, foreignFieldNames))
+			key := linkKey(getValueFromFields(object, foreignFieldNames))
 			fieldsSourceMap[key] = append(fieldsSourceMap[key], object.FieldByName(field.Name))
 		}
 	} else if indirectScopeValue.IsValid() {
-		key := toString(getValueFromFields(indirectScopeValue, foreignFieldNames))
+		key := linkKey(getValueFromFields(indirectScopeValue, foreignFieldNames))
 		fieldsSourceMap[key] = append(fieldsSourceMap[key], indirectScopeValue.FieldByName(field.Name))
 	}
 

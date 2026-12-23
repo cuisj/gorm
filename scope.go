@@ -22,8 +22,14 @@ type Scope struct {
 	instanceID      string
 	primaryKeyField *Field
 	skipLeft        bool
+	rekey           bool
+	requireWhere    bool
 	fields          *[]*Field
 	selectAttrs     *[]string
+
+	// Used only by the opt-in openGauss path.
+	originalKeys       []openGaussKey
+	expandedProjection string
 }
 
 // IndirectValue return scope's reflect value's indirect value
@@ -66,8 +72,16 @@ func (scope *Scope) Dialect() Dialect {
 	return scope.db.dialect
 }
 
+func (scope *Scope) physicalIdentifier(name string) string {
+	if scope.lowercaseOpenGauss() {
+		return strings.ToLower(name)
+	}
+	return name
+}
+
 // Quote used to quote string to escape them for database
 func (scope *Scope) Quote(str string) string {
+	str = scope.physicalIdentifier(str)
 	if strings.Contains(str, ".") {
 		newStrs := []string{}
 		for _, str := range strings.Split(str, ".") {
@@ -133,6 +147,12 @@ func (scope *Scope) Fields() []*Field {
 
 // FieldByName find `gorm.Field` with field name or db name
 func (scope *Scope) FieldByName(name string) (field *Field, ok bool) {
+	field, _ = scope.lookupField(name)
+	return field, field != nil
+}
+
+// lookupField reports whether the match required case folding.
+func (scope *Scope) lookupField(name string) (field *Field, folded bool) {
 	var (
 		dbName           = ToColumnName(name)
 		mostMatchedField *Field
@@ -140,10 +160,26 @@ func (scope *Scope) FieldByName(name string) (field *Field, ok bool) {
 
 	for _, field := range scope.Fields() {
 		if field.Name == name || field.DBName == name {
-			return field, true
+			if field.IsIgnored && scope.lowercaseOpenGauss() && strings.EqualFold(name, field.DBName) {
+				if key := openGaussShadowedKey(scope.Fields(), field); key != nil {
+					return key, key.DBName != name
+				}
+			}
+			return field, false
 		}
 		if field.DBName == dbName {
 			mostMatchedField = field
+		}
+	}
+	if mostMatchedField != nil || !scope.lowercaseOpenGauss() {
+		return mostMatchedField, false
+	}
+	for _, candidate := range scope.Fields() {
+		if candidate.IsNormal && !candidate.IsIgnored && strings.EqualFold(candidate.DBName, name) {
+			if mostMatchedField != nil {
+				return nil, false
+			}
+			mostMatchedField = candidate
 		}
 	}
 	return mostMatchedField, mostMatchedField != nil
@@ -163,7 +199,7 @@ func (scope *Scope) PrimaryFields() (fields []*Field) {
 func (scope *Scope) PrimaryField() *Field {
 	if primaryFields := scope.GetModelStruct().PrimaryFields; len(primaryFields) > 0 {
 		if len(primaryFields) > 1 {
-			if field, ok := scope.FieldByName("id"); ok {
+			if field, ok := scope.FieldByName("id"); ok && (field.IsPrimaryKey || !scope.lowercaseOpenGauss()) {
 				return field
 			}
 		}
@@ -186,6 +222,20 @@ func (scope *Scope) PrimaryKeyZero() bool {
 	return field == nil || field.IsBlank
 }
 
+// A zero component must not discard the remaining composite key predicates.
+// Keep the separate new-record check (PrimaryKeyZero) unchanged.
+func (scope *Scope) hasPrimaryCondition() bool {
+	if !scope.lowercaseOpenGauss() {
+		return !scope.PrimaryKeyZero()
+	}
+	for _, field := range scope.PrimaryFields() {
+		if !field.IsBlank {
+			return true
+		}
+	}
+	return false
+}
+
 // PrimaryKeyValue get the primary key's value
 func (scope *Scope) PrimaryKeyValue() interface{} {
 	if field := scope.PrimaryField(); field != nil && field.Field.IsValid() {
@@ -197,7 +247,7 @@ func (scope *Scope) PrimaryKeyValue() interface{} {
 // HasColumn to check if has column
 func (scope *Scope) HasColumn(column string) bool {
 	for _, field := range scope.GetStructFields() {
-		if field.IsNormal && (field.Name == column || field.DBName == column) {
+		if field.IsNormal && (field.Name == column || field.DBName == column || (scope.lowercaseOpenGauss() && strings.EqualFold(field.DBName, column))) {
 			return true
 		}
 	}
@@ -212,10 +262,22 @@ func (scope *Scope) SetColumn(column interface{}, value interface{}) error {
 		defer scope.InstanceSet("gorm:update_attrs", updateAttrs)
 	}
 
-	if field, ok := column.(*Field); ok {
+	set := func(field *Field) error {
 		updateAttrs[field.DBName] = value
+		if field.IsPrimaryKey && scope.deferOpenGaussKey() {
+			return nil
+		}
 		return field.Set(value)
+	}
+	if field, ok := column.(*Field); ok {
+		return set(field)
 	} else if name, ok := column.(string); ok {
+		if scope.lowercaseOpenGauss() {
+			if field, found := scope.FieldByName(name); found && !field.IsIgnored {
+				return set(field)
+			}
+			return errors.New("could not convert column to field")
+		}
 		var (
 			dbName           = ToDBName(name)
 			mostMatchedField *Field
@@ -419,6 +481,9 @@ func (scope *Scope) CommitOrRollback() *Scope {
 			} else {
 				scope.Err(db.Commit())
 			}
+			if scope.rekey && scope.HasError() {
+				scope.restoreOpenGaussKeys(false)
+			}
 			scope.db.db = scope.db.parent.db
 		}
 	}
@@ -473,12 +538,29 @@ func (scope *Scope) quoteIfPossible(str string) string {
 	return str
 }
 
-// Resolve DM column names once per result set using the actual scan target.
+// The DM and lowercase openGauss schemas both have legacy models whose
+// column tags use a different case from the result labels.
+func (scope *Scope) foldResultLabels() bool {
+	return scope.Dialect().GetName() == "dm" || scope.lowercaseOpenGauss()
+}
+
+// Resolve column names once per result set using the actual scan target.
 func (scope *Scope) rowScanner(rows *sql.Rows, columns []string, explicit bool) func([]*Field) {
-	resolve := scope.Dialect().GetName() == "dm"
+	resolve := scope.foldResultLabels()
 	return func(fields []*Field) {
 		if resolve {
-			columns = dmScanColumns(columns, fields, explicit)
+			targets := fields
+			if scope.lowercaseOpenGauss() {
+				// An ignored DTO field must not take an exact label away
+				// from the physical key when its tag uses different case.
+				for i := len(fields) - 1; i >= 0; i-- {
+					if fields[i].IsIgnored && openGaussShadowedKey(fields, fields[i]) != nil {
+						// Cap the prefix to keep the actual scan fields intact.
+						targets = append(targets[:i:i], targets[i+1:]...)
+					}
+				}
+			}
+			columns = dmScanColumns(columns, targets, explicit)
 			resolve = false
 		}
 		scope.scan(rows, columns, fields)
@@ -494,6 +576,7 @@ func (scope *Scope) scan(rows *sql.Rows, columns []string, fields []*Field) {
 		resetFields        = map[int]*Field{}
 	)
 
+	fold := scope.foldResultLabels()
 	for index, column := range columns {
 		values[index] = &ignored
 
@@ -505,7 +588,7 @@ func (scope *Scope) scan(rows *sql.Rows, columns []string, fields []*Field) {
 		}
 
 		for fieldIndex, field := range selectFields {
-			if field.DBName == column && (field.IsNormal || field.IsIgnored || scope.Dialect().GetName() != "dm") {
+			if field.DBName == column && (field.IsNormal || field.IsIgnored || !fold) {
 				if field.Field.Kind() == reflect.Ptr {
 					// A pointer can supersede an ignored value field with the same column.
 					delete(resetFields, index)
@@ -734,7 +817,8 @@ func (scope *Scope) whereSQL() (sql string) {
 		primaryConditions = append(primaryConditions, sql)
 	}
 
-	if !scope.PrimaryKeyZero() {
+	hasPrimary := scope.hasPrimaryCondition()
+	if hasPrimary {
 		for _, field := range scope.PrimaryFields() {
 			sql := fmt.Sprintf("%v.%v = %v", quotedTableName, scope.Quote(field.DBName), scope.AddToVars(field.Field.Interface()))
 			primaryConditions = append(primaryConditions, sql)
@@ -769,6 +853,11 @@ func (scope *Scope) whereSQL() (sql string) {
 		combinedSQL = orSQL
 	}
 
+	// Where(emptyMap) adds a search clause but generates no predicate.
+	// A soft-delete filter alone cannot identify the row being re-keyed.
+	if (scope.rekey || scope.requireWhere) && !hasPrimary && combinedSQL == "" {
+		scope.Err(errors.New("gorm: missing WHERE clause for primary key write"))
+	}
 	if len(primaryConditions) > 0 {
 		sql = "WHERE " + strings.Join(primaryConditions, " AND ")
 		if len(combinedSQL) > 0 {
@@ -788,7 +877,12 @@ func (scope *Scope) selectSQL() string {
 
 		return "*"
 	}
-	return scope.buildSelectQuery(scope.Search.selects)
+	projection := scope.buildSelectQuery(scope.Search.selects)
+	if scope.lowercaseOpenGauss() {
+		// Reuse expanded Expr aliases without binding their arguments twice.
+		scope.expandedProjection = projection
+	}
+	return projection
 }
 
 func (scope *Scope) orderSQL() string {
@@ -799,7 +893,11 @@ func (scope *Scope) orderSQL() string {
 	var orders []string
 	for _, order := range scope.Search.orders {
 		if str, ok := order.(string); ok {
-			orders = append(orders, scope.quoteIfPossible(str))
+			if alias, ok := scope.quotedProjection(str); ok {
+				orders = append(orders, alias)
+			} else {
+				orders = append(orders, scope.quoteIfPossible(str))
+			}
 		} else if expr, ok := order.(*SqlExpr); ok {
 			exp := expr.expr
 			for _, arg := range expr.args {
@@ -880,6 +978,9 @@ func (scope *Scope) callCallbacks(funcs []*func(s *Scope)) *Scope {
 		if err := recover(); err != nil {
 			if db, ok := scope.db.db.(sqlTx); ok {
 				db.Rollback()
+				if scope.rekey {
+					scope.restoreOpenGaussKeys(false)
+				}
 			}
 			panic(err)
 		}
@@ -893,7 +994,15 @@ func (scope *Scope) callCallbacks(funcs []*func(s *Scope)) *Scope {
 	return scope
 }
 
-func convertInterfaceToMap(values interface{}, withIgnoredField bool, db *DB) map[string]interface{} {
+// A virtual field can itself hold *SqlExpr as callback data. Only an
+// expression explicitly supplied through a map requests a SQL assignment.
+type openGaussAssignment struct {
+	value  interface{}
+	sqlKey string
+}
+
+func convertInterfaceToMap(values interface{}, withIgnoredField bool, scope *Scope, virtual map[*Field]openGaussAssignment) map[string]interface{} {
+	db := scope.db
 	var attrs = map[string]interface{}{}
 
 	switch value := values.(type) {
@@ -901,7 +1010,34 @@ func convertInterfaceToMap(values interface{}, withIgnoredField bool, db *DB) ma
 		return value
 	case []interface{}:
 		for _, v := range value {
-			for key, value := range convertInterfaceToMap(v, withIgnoredField, db) {
+			// Assign mixes maps and structs. Merge both sources in call
+			// order, without letting an earlier map override a later struct.
+			var seen map[*Field]bool
+			for key, value := range convertInterfaceToMap(v, withIgnoredField, scope, virtual) {
+				if virtual != nil {
+					if target, ok := scope.FieldByName(key); ok && target.IsIgnored {
+						if scope.changeableField(target) {
+							if seen == nil {
+								seen = make(map[*Field]bool)
+							}
+							if seen[target] {
+								db.AddError(fmt.Errorf("gorm: duplicate update column %q", target.DBName))
+								return nil
+							}
+							seen[target] = true
+							assignment := openGaussAssignment{value: value}
+							if expr, ok := value.(*SqlExpr); ok && reflect.ValueOf(v).Kind() == reflect.Map {
+								if expr == nil {
+									db.AddError(fmt.Errorf("gorm: nil SQL expression for column %q", key))
+									return nil
+								}
+								assignment.sqlKey = key
+							}
+							virtual[target] = assignment
+						}
+						continue
+					}
+				}
 				attrs[key] = value
 			}
 		}
@@ -911,11 +1047,24 @@ func convertInterfaceToMap(values interface{}, withIgnoredField bool, db *DB) ma
 		switch reflectValue.Kind() {
 		case reflect.Map:
 			for _, key := range reflectValue.MapKeys() {
-				attrs[ToColumnName(key.Interface().(string))] = reflectValue.MapIndex(key).Interface()
+				column := ToColumnName(key.Interface().(string))
+				if _, exists := attrs[column]; exists && scope.lowercaseOpenGauss() {
+					db.AddError(fmt.Errorf("gorm: duplicate update column %q", column))
+					return nil
+				}
+				attrs[column] = reflectValue.MapIndex(key).Interface()
 			}
 		default:
 			for _, field := range (&Scope{Value: values, db: db}).Fields() {
 				if !field.IsBlank && (withIgnoredField || !field.IsIgnored) {
+					// Keep virtual attributes for callbacks, but never treat an
+					// ignored struct field as a write to a physical column.
+					if field.IsIgnored && virtual != nil {
+						if target, ok := scope.FieldByName(field.DBName); ok && target.IsIgnored && scope.changeableField(target) {
+							virtual[target] = openGaussAssignment{value: field.Field.Interface()}
+						}
+						continue
+					}
 					attrs[field.DBName] = field.Field.Interface()
 				}
 			}
@@ -925,23 +1074,53 @@ func convertInterfaceToMap(values interface{}, withIgnoredField bool, db *DB) ma
 }
 
 func (scope *Scope) updatedAttrsWithValues(value interface{}) (results map[string]interface{}, hasUpdate bool) {
-	if scope.IndirectValue().Kind() != reflect.Struct {
-		return convertInterfaceToMap(value, false, scope.db), true
+	model := scope.IndirectValue().Kind() == reflect.Struct
+	fold := scope.lowercaseOpenGauss()
+	var virtual map[*Field]openGaussAssignment
+	if fold && model {
+		if _, updating := scope.InstanceGet("gorm:update_interface"); updating {
+			virtual = make(map[*Field]openGaussAssignment)
+		}
+	}
+	attrs := convertInterfaceToMap(value, model, scope, virtual)
+	if fold {
+		if scope.HasError() {
+			return nil, false
+		}
+		for field, assignment := range virtual {
+			if assignment.sqlKey != "" {
+				attrs[assignment.sqlKey] = assignment.value
+				delete(virtual, field)
+			}
+		}
+		if scope.Err(scope.validateOpenGaussUpdate(attrs, model)) != nil {
+			return nil, false
+		}
+		// Decode for callbacks only after validating the persisted columns.
+		for field, assignment := range virtual {
+			field.Set(assignment.value)
+		}
+	}
+	if !model {
+		return attrs, true
 	}
 
 	results = map[string]interface{}{}
 
-	for key, value := range convertInterfaceToMap(value, true, scope.db) {
-		if field, ok := scope.FieldByName(key); ok {
+	for key, value := range attrs {
+		if field, folded := scope.lookupField(key); field != nil {
 			if scope.changeableField(field) {
-				if _, ok := value.(*SqlExpr); ok {
+				_, expr := value.(*SqlExpr)
+				if (field.IsPrimaryKey && scope.deferOpenGaussKey()) || expr {
 					hasUpdate = true
 					results[field.DBName] = value
 				} else {
 					err := field.Set(value)
 					if field.IsNormal && !field.IsIgnored {
 						hasUpdate = true
-						if err == ErrUnaddressable {
+						// A folded map key previously bound the original value.
+						// Do not replace SQL NULL or numbers with Go conversions.
+						if err == ErrUnaddressable || folded {
 							results[field.DBName] = value
 						} else {
 							results[field.DBName] = field.Field.Interface()
@@ -1074,7 +1253,7 @@ func (scope *Scope) trace(t time.Time) {
 func (scope *Scope) changeableField(field *Field) bool {
 	if selectAttrs := scope.SelectAttrs(); len(selectAttrs) > 0 {
 		for _, attr := range selectAttrs {
-			if field.Name == attr || field.DBName == attr {
+			if field.Name == attr || field.DBName == attr || (scope.lowercaseOpenGauss() && strings.EqualFold(field.DBName, attr)) {
 				return true
 			}
 		}
@@ -1082,7 +1261,7 @@ func (scope *Scope) changeableField(field *Field) bool {
 	}
 
 	for _, attr := range scope.OmitAttrs() {
-		if field.Name == attr || field.DBName == attr {
+		if field.Name == attr || field.DBName == attr || (scope.lowercaseOpenGauss() && strings.EqualFold(field.DBName, attr)) {
 			return false
 		}
 	}
@@ -1151,7 +1330,7 @@ func (scope *Scope) createJoinTable(field *StructField) {
 	if relationship := field.Relationship; relationship != nil && relationship.JoinTableHandler != nil {
 		joinTableHandler := relationship.JoinTableHandler
 		joinTable := joinTableHandler.Table(scope.db)
-		if !scope.Dialect().HasTable(joinTable) {
+		if !scope.Dialect().HasTable(scope.physicalIdentifier(joinTable)) {
 			toScope := &Scope{Value: reflect.New(field.Struct.Type).Interface()}
 
 			var sqlTypes, primaryKeys []string
@@ -1232,7 +1411,16 @@ func (scope *Scope) dropColumn(column string) {
 }
 
 func (scope *Scope) addIndex(unique bool, indexName string, column ...string) {
-	if scope.Dialect().HasIndex(scope.TableName(), indexName) {
+	tableName := scope.physicalIdentifier(scope.TableName())
+	lookupName := indexName
+	if scope.lowercaseOpenGauss() {
+		if len(indexName) >= 2 && indexName[0] == '"' && indexName[len(indexName)-1] == '"' {
+			lookupName = strings.ReplaceAll(indexName[1:len(indexName)-1], `""`, `"`)
+		} else {
+			lookupName = scope.physicalIdentifier(indexName)
+		}
+	}
+	if scope.Dialect().HasIndex(tableName, lookupName) {
 		return
 	}
 
@@ -1253,7 +1441,7 @@ func (scope *Scope) addForeignKey(field string, dest string, onDelete string, on
 	// Compatible with old generated key
 	keyName := scope.Dialect().BuildKeyName(scope.TableName(), field, dest, "foreign")
 
-	if scope.Dialect().HasForeignKey(scope.TableName(), keyName) {
+	if scope.Dialect().HasForeignKey(scope.physicalIdentifier(scope.TableName()), scope.physicalIdentifier(keyName)) {
 		return
 	}
 	var query = `ALTER TABLE %s ADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s ON DELETE %s ON UPDATE %s;`
@@ -1262,7 +1450,7 @@ func (scope *Scope) addForeignKey(field string, dest string, onDelete string, on
 
 func (scope *Scope) removeForeignKey(field string, dest string) {
 	keyName := scope.Dialect().BuildKeyName(scope.TableName(), field, dest, "foreign")
-	if !scope.Dialect().HasForeignKey(scope.TableName(), keyName) {
+	if !scope.Dialect().HasForeignKey(scope.physicalIdentifier(scope.TableName()), scope.physicalIdentifier(keyName)) {
 		return
 	}
 	var mysql mysql
@@ -1281,14 +1469,18 @@ func (scope *Scope) removeIndex(indexName string) {
 }
 
 func (scope *Scope) autoMigrate() *Scope {
-	tableName := scope.TableName()
+	tableName := scope.physicalIdentifier(scope.TableName())
 	quotedTableName := scope.QuotedTableName()
 
 	if !scope.Dialect().HasTable(tableName) {
 		scope.createTable()
 	} else {
+		hasColumn := scope.Dialect().HasColumn
+		if d, ok := scope.Dialect().(*opengauss); ok && scope.lowercaseOpenGauss() {
+			hasColumn = d.hasCurrentColumn
+		}
 		for _, field := range scope.GetModelStruct().StructFields {
-			if !scope.Dialect().HasColumn(tableName, field.DBName) {
+			if !hasColumn(tableName, scope.physicalIdentifier(field.DBName)) {
 				if field.IsNormal {
 					sqlTag := scope.Dialect().DataTypeOf(field)
 					scope.Raw(fmt.Sprintf("ALTER TABLE %v ADD %v %v;", quotedTableName, scope.Quote(field.DBName), sqlTag)).Exec()
@@ -1437,7 +1629,7 @@ func (scope *Scope) getColumnAsScope(column string) *Scope {
 }
 
 func (scope *Scope) hasConditions() bool {
-	return !scope.PrimaryKeyZero() ||
+	return scope.hasPrimaryCondition() ||
 		len(scope.Search.whereConditions) > 0 ||
 		len(scope.Search.orConditions) > 0 ||
 		len(scope.Search.notConditions) > 0
